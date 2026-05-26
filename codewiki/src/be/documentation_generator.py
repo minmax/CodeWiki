@@ -1,3 +1,5 @@
+import asyncio
+import asyncio
 import logging
 import os
 import json
@@ -170,42 +172,67 @@ class DocumentationGenerator:
         final_module_tree = module_tree
         processed_modules = set()
 
+        # Concurrency for top-level leaf modules. Env CODEWIKI_LEAF_CONCURRENCY=N (default 10).
+        leaf_concurrency = max(1, int(os.environ.get("CODEWIKI_LEAF_CONCURRENCY", "10")))
+
         if len(module_tree) > 0:
+            # Split processing_order into leaves and parents.
+            # Leaves are independent and run in parallel; parents depend on children → sequential.
+            leaves: list[tuple[list, str, dict]] = []
+            parents: list[tuple[list, str]] = []
             for module_path, module_name in processing_order:
-                try:
-                    # Reload module tree to get latest hierarchical structure from sub-agent modifications
-                    module_tree = file_manager.load_json(module_tree_path)
-                    
-                    # Get the module info from the tree
-                    module_info = module_tree
-                    for path_part in module_path:
-                        module_info = module_info[path_part]
-                        if path_part != module_path[-1]:  # Not the last part
-                            module_info = module_info.get("children", {})
-                    
-                    # Skip if already processed
-                    module_key = "/".join(module_path)
-                    if module_key in processed_modules:
-                        continue
-                    
-                    # Process the module
-                    if self.is_leaf_module(module_info):
+                module_info = module_tree
+                for path_part in module_path:
+                    module_info = module_info[path_part]
+                    if path_part != module_path[-1]:
+                        module_info = module_info.get("children", {})
+                if self.is_leaf_module(module_info):
+                    leaves.append((module_path, module_name, module_info))
+                else:
+                    parents.append((module_path, module_name))
+
+            sem = asyncio.Semaphore(leaf_concurrency)
+
+            async def _run_leaf(module_path, module_name, module_info):
+                module_key = "/".join(module_path)
+                if module_key in processed_modules:
+                    return
+                async with sem:
+                    try:
                         logger.info(f"📄 Processing leaf module: {module_key}")
-                        final_module_tree = await self.backend.run_module_agent(
+                        await self.backend.run_module_agent(
                             module_name=module_name,
                             components=components,
                             core_component_ids=module_info["components"],
                             module_path=module_path,
                             working_dir=working_dir,
                         )
-                    else:
-                        logger.info(f"📁 Processing parent module: {module_key}")
-                        final_module_tree = await self.generate_parent_module_docs(
-                            module_path, working_dir
-                        )
-                    
+                        processed_modules.add(module_key)
+                    except Exception as e:
+                        logger.error(f"Failed to process module {module_key}: {str(e)}")
+                        logger.error(f"Traceback: {traceback.format_exc()}")
+
+            if leaves:
+                logger.info(f"⚡ Processing {len(leaves)} leaf modules with concurrency={leaf_concurrency}")
+                await asyncio.gather(*[_run_leaf(*l) for l in leaves])
+
+            # Parents must run sequentially (each may depend on children's docs).
+            for module_path, module_name in parents:
+                try:
+                    # Reload module tree to get latest hierarchical structure from sub-agent modifications
+                    module_tree = file_manager.load_json(module_tree_path)
+
+                    module_key = "/".join(module_path)
+                    if module_key in processed_modules:
+                        continue
+
+                    logger.info(f"📁 Processing parent module: {module_key}")
+                    final_module_tree = await self.generate_parent_module_docs(
+                        module_path, working_dir
+                    )
+
                     processed_modules.add(module_key)
-                    
+
                 except Exception as e:
                     logger.error(f"Failed to process module {module_key}: {str(e)}")
                     logger.error(f"Traceback: {traceback.format_exc()}")

@@ -1,6 +1,9 @@
 from typing import List, Dict, Any, Callable, Optional
 from collections import defaultdict
 import logging
+import os
+import sys
+import json
 import traceback
 logger = logging.getLogger(__name__)
 
@@ -63,6 +66,39 @@ def cluster_modules(
             ``call_llm`` for backward compatibility with direct callers.
     """
     potential_core_components, potential_core_components_with_code = format_potential_core_components(leaf_nodes, components)
+
+    # === DUMP-AND-EXIT MODE ==========================================
+    # When env var CODEWIKI_DUMP_CLUSTERING points to a directory, write
+    # everything the cluster model would receive and exit. Lets a human
+    # (or a stronger LLM run by hand) produce module_tree.json manually,
+    # then re-run normally — the cache logic in doc_generator picks it up.
+    # Only fires at the top-level call (current_module_tree == {}).
+    dump_dir = os.environ.get("CODEWIKI_DUMP_CLUSTERING")
+    if dump_dir and current_module_tree == {}:
+        os.makedirs(dump_dir, exist_ok=True)
+        prompt = format_cluster_prompt(potential_core_components, current_module_tree, current_module_name)
+        dump = {
+            "leaf_nodes": list(leaf_nodes),
+            "components_summary": potential_core_components,
+            "components_with_code": potential_core_components_with_code,
+            "prompt": prompt,
+            "max_token_per_module": config.max_token_per_module,
+            "current_module_name": current_module_name,
+            "token_count_with_code": count_tokens(potential_core_components_with_code),
+        }
+        path = os.path.join(dump_dir, "clustering_dump.json")
+        with open(path, "w") as f:
+            json.dump(dump, f, indent=2)
+        # Also write the raw prompt as a separate readable file
+        with open(os.path.join(dump_dir, "clustering_prompt.txt"), "w") as f:
+            f.write(prompt)
+        logger.info(
+            f"CODEWIKI_DUMP_CLUSTERING active — wrote {path} and clustering_prompt.txt; exiting before LLM call."
+        )
+        print(f"\n✔ Clustering dump written to:\n  {path}\n  {os.path.join(dump_dir, 'clustering_prompt.txt')}\n")
+        print("Produce module_tree.json by hand, save it as docs/first_module_tree.json, then re-run without CODEWIKI_DUMP_CLUSTERING.")
+        sys.exit(0)
+    # =================================================================
 
     if count_tokens(potential_core_components_with_code) <= config.max_token_per_module:
         logger.debug(f"Skipping clustering for {current_module_name} because the potential core components are too few: {count_tokens(potential_core_components_with_code)} tokens")

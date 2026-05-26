@@ -21,6 +21,7 @@ import contextlib
 import json
 import logging
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -279,33 +280,61 @@ class CawToolKit(
         for sub_name, core_ids in sub_module_specs.items():
             value[sub_name] = {"components": core_ids, "children": {}}
 
-        try:
-            for sub_name, core_ids in sub_module_specs.items():
-                indent = "  " * deps.current_depth
-                arrow = "└─" if deps.current_depth > 0 else "→"
-                logger.info("%s%s Generating documentation for sub-module: %s", indent, arrow, sub_name)
+        # Parallel sub-module generation.  Each sub-module is an independent LLM call
+        # (separate components, separate output .md, no cross-deps). Mutable state
+        # (deps.current_module_name / current_depth / path_to_current_module) is NOT
+        # touched here — each worker passes its own snapshot of module_path + depth.
+        # Cap concurrency to protect upstream rate limits.
+        max_workers = max(1, int(os.environ.get("CODEWIKI_SUBMODULE_CONCURRENCY", "5")))
+        child_depth = deps.current_depth + 1
+        parent_path_snapshot = list(deps.path_to_current_module)
+        parent_indent = "  " * deps.current_depth
+        arrow = "└─" if deps.current_depth > 0 else "→"
 
-                deps.current_module_name = sub_name
-                deps.path_to_current_module.append(sub_name)
-                deps.current_depth += 1
-                try:
-                    # Spawn a fresh caw session for the sub-module.  We already
-                    # run inside a worker thread (started by the parent tool
-                    # call), so call the sync entry point directly to avoid
-                    # double-wrapping.  ``start_depth`` carries the parent's
-                    # depth so the sub-agent's max_depth guard stays accurate.
-                    self._backend._run_module_agent_sync(
-                        module_name=sub_name,
-                        components=deps.components,
-                        core_component_ids=core_ids,
-                        module_path=list(deps.path_to_current_module),
-                        working_dir=deps.absolute_docs_path,
-                        start_depth=deps.current_depth,
-                        module_tree=deps.module_tree,
-                    )
-                finally:
-                    deps.path_to_current_module.pop()
-                    deps.current_depth -= 1
+        def _run_one_sub(sub_name: str, core_ids):
+            logger.info(
+                "%s%s Generating documentation for sub-module: %s",
+                parent_indent,
+                arrow,
+                sub_name,
+            )
+            self._backend._run_module_agent_sync(
+                module_name=sub_name,
+                components=deps.components,
+                core_component_ids=core_ids,
+                module_path=parent_path_snapshot + [sub_name],
+                working_dir=deps.absolute_docs_path,
+                start_depth=child_depth,
+                module_tree=deps.module_tree,
+            )
+
+        try:
+            if max_workers > 1 and len(sub_module_specs) > 1:
+                logger.info(
+                    "%s⚡ Parallel sub-module generation: %d items, workers=%d",
+                    parent_indent,
+                    len(sub_module_specs),
+                    min(max_workers, len(sub_module_specs)),
+                )
+                with ThreadPoolExecutor(
+                    max_workers=min(max_workers, len(sub_module_specs))
+                ) as ex:
+                    futures = [
+                        ex.submit(_run_one_sub, sub_name, core_ids)
+                        for sub_name, core_ids in sub_module_specs.items()
+                    ]
+                    errors: list[BaseException] = []
+                    for f in futures:
+                        try:
+                            f.result()
+                        except BaseException as e:
+                            errors.append(e)
+                    if errors:
+                        # Surface the first failure; others are already logged by the worker.
+                        raise errors[0]
+            else:
+                for sub_name, core_ids in sub_module_specs.items():
+                    _run_one_sub(sub_name, core_ids)
         finally:
             deps.current_module_name = previous_module_name
 
